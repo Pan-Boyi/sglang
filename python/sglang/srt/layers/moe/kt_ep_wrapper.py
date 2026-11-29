@@ -546,14 +546,35 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         )
 
     def _submit_raw_npu_graph(self, hidden_states: torch.Tensor, topk_output) -> None:
+        topk_weights, topk_ids, _ = topk_output
+        self._submit_npu_graph_callback(hidden_states, topk_ids, topk_weights)
+
+    def _submit_npu_graph_callback(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> None:
         import torch_npu
 
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
+            kt_graph_callback_owners,
+        )
+
         assert self.wrapper is not None
-        topk_weights, topk_ids, _ = topk_output
         stream = kt_current_stream(hidden_states.device)
         _ensure_npu_subscribe_report(stream)
         stream_handle = kt_current_stream_handle(hidden_states.device)
         self.wrapper.copy_inputs_to_cpu_buffers(hidden_states, topk_ids, topk_weights)
+        owners = kt_graph_callback_owners.get()
+        if owners is not None:
+            launch = getattr(self.wrapper, "launch_pinned_forward_direct_ascend", None)
+            # Reading the handle after the copies flushes their task queue before ACL
+            # enqueues the callback on the same capture stream.
+            if launch is not None and launch(
+                hidden_states, int(stream.npu_stream), owners
+            ):
+                return
         torch_npu.npu._launch_host_func(
             stream,
             _kt_npu_graph_host_forward,
@@ -692,19 +713,8 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         x: torch.Tensor,
     ) -> None:
         """Capture CPU MoE as an Ascend graph host callback."""
-        import torch_npu
-
-        assert self.wrapper is not None
         topk_weights, topk_ids, _ = dispatch_output.topk_output
-        stream = kt_current_stream(x.device)
-        _ensure_npu_subscribe_report(stream)
-        stream_handle = kt_current_stream_handle(x.device)
-        self.wrapper.copy_inputs_to_cpu_buffers(x, topk_ids, topk_weights)
-        torch_npu.npu._launch_host_func(
-            stream,
-            _kt_npu_graph_host_forward,
-            (self.wrapper, x, stream_handle),
-        )
+        self._submit_npu_graph_callback(x, topk_ids, topk_weights)
 
     def apply(
         self,

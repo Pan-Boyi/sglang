@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import threading
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -38,6 +39,11 @@ if TYPE_CHECKING:
     )
 
 
+kt_graph_callback_owners: ContextVar[Optional[list]] = ContextVar(
+    "kt_graph_callback_owners", default=None
+)
+
+
 class NPUCudaGraphBackend(BaseCudaGraphBackend):
     """One torch.npu.NPUGraph per shape; attention metadata captured
     inside the graph. replay_with_input_update substitutes fresh
@@ -51,6 +57,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
     ) -> None:
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
+        self._kt_callback_owners: Dict[ShapeKey, list] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
@@ -63,6 +70,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         self._enable_torch_compile = getattr(
             cuda_graph_runner, "enable_torch_compile", False
         )
+        self._enable_kt_fast_callback = get_bool_env_var("KT_DECODE_FAST_CB")
 
     @contextmanager
     def capture_session(self, stream):
@@ -112,19 +120,39 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
-        with (
-            skip_guard_context,
-            graph_ctx(
-                graph,
-                pool=self._pool,
-                stream=self._capture_stream,
-                auto_dispatch_capture=True,
-            ),
-        ):
-            out = forward_fn()
+        callback_owners = (
+            []
+            if self._enable_kt_fast_callback and not self._enable_torch_compile
+            else None
+        )
+        token = kt_graph_callback_owners.set(callback_owners)
+        try:
+            with (
+                skip_guard_context,
+                graph_ctx(
+                    graph,
+                    pool=self._pool,
+                    stream=self._capture_stream,
+                    auto_dispatch_capture=True,
+                ),
+            ):
+                out = forward_fn()
+            if shape_key in self._kt_callback_owners:
+                self._device_module.synchronize()
+                self._graphs[shape_key].reset()
+        except BaseException:
+            if callback_owners:
+                graph.reset()
+            raise
+        finally:
+            kt_graph_callback_owners.reset(token)
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+        if callback_owners:
+            self._kt_callback_owners[shape_key] = callback_owners
+        else:
+            self._kt_callback_owners.pop(shape_key, None)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -177,6 +205,11 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
+        if self._kt_callback_owners:
+            self._device_module.synchronize()
+            for shape_key in self._kt_callback_owners:
+                self._graphs[shape_key].reset()
         self._graphs.clear()
         self._outputs.clear()
+        self._kt_callback_owners.clear()
         self._pool = None
